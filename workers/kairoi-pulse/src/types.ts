@@ -31,13 +31,20 @@ export interface HealthResponse {
 
 export interface ErrorResponse {
   error: {
-    code: "BAD_REQUEST" | "NOT_FOUND" | "METHOD_NOT_ALLOWED" | "INTERNAL_ERROR";
+    code:
+      | "BAD_REQUEST"
+      | "NOT_FOUND"
+      | "METHOD_NOT_ALLOWED"
+      | "INTERNAL_ERROR"
+      | "TOO_MANY_REQUESTS"
+      | "UNSUPPORTED_MEDIA_TYPE";
     message: string;
   };
 }
 
 export interface Env {
   PULSE_KV?: KVNamespace;
+  WRITE_LIMITER?: RateLimit;
 }
 
 /** One-click status cycle: todo -> in-progress -> blocked -> done -> todo. */

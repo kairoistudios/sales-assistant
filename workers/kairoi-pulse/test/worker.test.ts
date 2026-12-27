@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import worker, { createApp } from "../src/index";
+import { beforeEach, describe, expect, it } from "vitest";
+import worker, { createApp, resetFallbackWriteLimiter } from "../src/index";
 import { KvTaskStore, MemoryTaskStore, TASKS_KV_KEY } from "../src/store";
 import type { Env, ErrorResponse, HealthResponse, Task } from "../src/types";
 import { escapeHtml } from "../src/validation";
@@ -63,6 +63,10 @@ async function createTask(
   const body = await readJson<{ task: Task }>(response);
   return body.task;
 }
+
+beforeEach(() => {
+  resetFallbackWriteLimiter();
+});
 
 describe("GET /api/health", () => {
   it("reports memory storage when PULSE_KV is absent", async () => {
@@ -348,5 +352,239 @@ describe("KvTaskStore", () => {
     expect(kv.data.get(TASKS_KV_KEY)).toContain(created.id);
     const listed = await store.list();
     expect(listed[0]?.id).toBe(created.id);
+  });
+});
+
+describe("KP-01 task cap and write rate limiting", () => {
+  it("returns 429 TOO_MANY_REQUESTS when the task cap is reached and does not grow the store", async () => {
+    const store = new MemoryTaskStore({ maxTasks: 2 });
+    const app = createApp(store, { fallbackWriteLimit: false });
+
+    await createTask(app, { title: "One", owner: "sam" });
+    await createTask(app, { title: "Two", owner: "sam" });
+
+    const capped = await app.fetch(
+      jsonRequest("/api/tasks", {
+        method: "POST",
+        json: { title: "Three", owner: "sam" },
+      }),
+    );
+    expect(capped.status).toBe(429);
+    expectSecurityHeaders(capped, true);
+    expect((await readJson<ErrorResponse>(capped)).error.code).toBe("TOO_MANY_REQUESTS");
+    expect(await store.list()).toHaveLength(2);
+  });
+
+  it("returns 429 when WRITE_LIMITER rejects POST and PATCH writes", async () => {
+    const keys: string[] = [];
+    const env: Env = {
+      WRITE_LIMITER: {
+        async limit({ key }) {
+          keys.push(key);
+          return { success: false };
+        },
+      },
+    };
+    const store = new MemoryTaskStore();
+    const app = createApp(store, { fallbackWriteLimit: false });
+    const seeded = await store.create({ title: "Seed", owner: "sam", blocker: null });
+
+    const created = await app.fetch(
+      jsonRequest("/api/tasks", {
+        method: "POST",
+        headers: { "cf-connecting-ip": "203.0.113.10" },
+        json: { title: "Blocked", owner: "sam" },
+      }),
+      env,
+    );
+    expect(created.status).toBe(429);
+    expect(created.headers.get("retry-after")).toBe("60");
+    expectSecurityHeaders(created, true);
+    expect((await readJson<ErrorResponse>(created)).error.code).toBe("TOO_MANY_REQUESTS");
+    expect(await store.list()).toHaveLength(1);
+
+    const patched = await app.fetch(
+      jsonRequest(`/api/tasks/${seeded.id}`, {
+        method: "PATCH",
+        headers: { "x-forwarded-for": "198.51.100.20, 192.0.2.1" },
+        json: { status: "done" },
+      }),
+      env,
+    );
+    expect(patched.status).toBe(429);
+    expect(patched.headers.get("retry-after")).toBe("60");
+    expectSecurityHeaders(patched, true);
+    expect((await readJson<ErrorResponse>(patched)).error.code).toBe("TOO_MANY_REQUESTS");
+    expect((await store.list())[0]?.status).toBe("todo");
+    expect(keys).toEqual(["203.0.113.10", "198.51.100.20"]);
+  });
+
+  it("enforces the in-memory fallback limiter when WRITE_LIMITER is unbound", async () => {
+    const app = createApp(new MemoryTaskStore(), {
+      fallbackWriteLimit: { limit: 2, windowMs: 60_000 },
+    });
+    const headers = { "cf-connecting-ip": "203.0.113.55" };
+
+    const first = await app.fetch(
+      jsonRequest("/api/tasks", {
+        method: "POST",
+        headers,
+        json: { title: "First", owner: "sam" },
+      }),
+    );
+    expect(first.status).toBe(201);
+    const task = (await readJson<{ task: Task }>(first)).task;
+
+    const second = await app.fetch(
+      jsonRequest(`/api/tasks/${task.id}`, {
+        method: "PATCH",
+        headers,
+        json: { status: "in-progress" },
+      }),
+    );
+    expect(second.status).toBe(200);
+
+    const third = await app.fetch(
+      jsonRequest("/api/tasks", {
+        method: "POST",
+        headers,
+        json: { title: "Third", owner: "sam" },
+      }),
+    );
+    expect(third.status).toBe(429);
+    expect(third.headers.get("retry-after")).toBe("60");
+    expectSecurityHeaders(third, true);
+    expect((await readJson<ErrorResponse>(third)).error.code).toBe("TOO_MANY_REQUESTS");
+  });
+});
+
+describe("KP-02 Content-Type enforcement", () => {
+  it("returns 415 when Content-Type is missing or not JSON", async () => {
+    const app = createApp(new MemoryTaskStore(), { fallbackWriteLimit: false });
+
+    const missing = await app.fetch(
+      jsonRequest("/api/tasks", {
+        method: "POST",
+        body: JSON.stringify({ title: "No type", owner: "sam" }),
+      }),
+    );
+    expect(missing.status).toBe(415);
+    expectSecurityHeaders(missing, true);
+    expect((await readJson<ErrorResponse>(missing)).error.code).toBe("UNSUPPORTED_MEDIA_TYPE");
+
+    const plain = await app.fetch(
+      jsonRequest("/api/tasks", {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: JSON.stringify({ title: "Plain", owner: "sam" }),
+      }),
+    );
+    expect(plain.status).toBe(415);
+    expect((await readJson<ErrorResponse>(plain)).error.code).toBe("UNSUPPORTED_MEDIA_TYPE");
+  });
+
+  it("accepts application/json with a charset parameter", async () => {
+    const app = createApp(new MemoryTaskStore(), { fallbackWriteLimit: false });
+    const response = await app.fetch(
+      jsonRequest("/api/tasks", {
+        method: "POST",
+        headers: { "content-type": "application/json; charset=utf-8" },
+        body: JSON.stringify({ title: "Charset", owner: "sam" }),
+      }),
+    );
+    expect(response.status).toBe(201);
+    expect((await readJson<{ task: Task }>(response)).task.title).toBe("Charset");
+  });
+
+  it("sends Content-Type application/json from the UI client", async () => {
+    const app = createApp(new MemoryTaskStore(), { fallbackWriteLimit: false });
+    const home = await app.fetch(jsonRequest("/"));
+    const html = await home.text();
+    expect(html).toContain('headers: { "content-type": "application/json" }');
+  });
+});
+
+describe("KP-03 streaming payload limit", () => {
+  it("aborts a streamed body over 8,192 bytes without consuming later chunks", async () => {
+    const app = createApp(new MemoryTaskStore(), { fallbackWriteLimit: false });
+    let subsequentPulls = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        start(controller) {
+          controller.enqueue(new Uint8Array(8193));
+        },
+        pull() {
+          subsequentPulls += 1;
+          return new Promise(() => {
+            // Hang if the reader tries to consume bytes after the 8 KiB cap.
+          });
+        },
+        cancel() {
+          cancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+
+    const response = await app.fetch(
+      new Request("https://pulse.test/api/tasks", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: stream,
+        duplex: "half",
+      } as RequestInit),
+    );
+
+    expect(response.status).toBe(400);
+    expect((await readJson<ErrorResponse>(response)).error.code).toBe("BAD_REQUEST");
+    expect(cancelled).toBe(true);
+    expect(subsequentPulls).toBe(0);
+  });
+});
+
+describe("KP-04 malformed task ids", () => {
+  it("returns 400 BAD_REQUEST for a malformed percent-encoded task id", async () => {
+    const app = createApp(new MemoryTaskStore(), { fallbackWriteLimit: false });
+    const response = await app.fetch(
+      jsonRequest("/api/tasks/%E0%A4%A", { method: "PATCH", json: {} }),
+    );
+    expect(response.status).toBe(400);
+    expectSecurityHeaders(response, true);
+    expect((await readJson<ErrorResponse>(response)).error.code).toBe("BAD_REQUEST");
+  });
+});
+
+describe("KP-05 invalid stored task status", () => {
+  it("ignores corrupt KV records with unrecognized status and still renders GET /", async () => {
+    const kv = new MemoryKv();
+    const valid: Task = {
+      id: "11111111-1111-4111-8111-111111111111",
+      title: "Healthy task",
+      owner: "drew",
+      status: "todo",
+      blocker: null,
+      createdAt: "2026-12-27T00:00:00.000Z",
+      updatedAt: "2026-12-27T00:00:00.000Z",
+    };
+    kv.data.set(
+      TASKS_KV_KEY,
+      JSON.stringify([
+        valid,
+        { ...valid, id: "22222222-2222-4222-8222-222222222222", title: "Corrupt", status: "unknown" },
+      ]),
+    );
+
+    const store = new KvTaskStore(asKv(kv));
+    const listed = await store.list();
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.id).toBe(valid.id);
+
+    const env: Env = { PULSE_KV: asKv(kv) };
+    const home = await worker.fetch(jsonRequest("/"), env);
+    expect(home.status).toBe(200);
+    const html = await home.text();
+    expect(html).toContain("Healthy task");
+    expect(html).not.toContain("Corrupt");
   });
 });

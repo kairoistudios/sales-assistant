@@ -1,4 +1,5 @@
 import {
+  isTaskStatus,
   nextStatus,
   type CreateTaskInput,
   type PatchTaskInput,
@@ -7,6 +8,20 @@ import {
 } from "./types";
 
 export const TASKS_KV_KEY = "tasks:v1";
+export const MAX_TASKS = 200;
+
+export interface TaskStoreOptions {
+  maxTasks?: number;
+}
+
+export class TaskLimitError extends Error {
+  readonly code = "TOO_MANY_REQUESTS" as const;
+
+  constructor(maxTasks: number) {
+    super(`Task limit of ${maxTasks} reached.`);
+    this.name = "TaskLimitError";
+  }
+}
 
 export interface TaskStore {
   list(status?: TaskStatus): Promise<Task[]>;
@@ -47,7 +62,7 @@ function isTask(value: unknown): value is Task {
     typeof task.id === "string" &&
     typeof task.title === "string" &&
     typeof task.owner === "string" &&
-    typeof task.status === "string" &&
+    isTaskStatus(task.status) &&
     (task.blocker === null || typeof task.blocker === "string") &&
     typeof task.createdAt === "string" &&
     typeof task.updatedAt === "string"
@@ -61,8 +76,19 @@ function parseStoredTasks(raw: unknown): Task[] {
   return raw.filter(isTask);
 }
 
+function assertUnderTaskCap(tasks: Task[], maxTasks: number): void {
+  if (tasks.length >= maxTasks) {
+    throw new TaskLimitError(maxTasks);
+  }
+}
+
 export class MemoryTaskStore implements TaskStore {
   private tasks: Task[] = [];
+  private readonly maxTasks: number;
+
+  constructor(options?: TaskStoreOptions) {
+    this.maxTasks = options?.maxTasks ?? MAX_TASKS;
+  }
 
   async list(status?: TaskStatus): Promise<Task[]> {
     const ordered = sortNewestFirst(this.tasks);
@@ -70,6 +96,7 @@ export class MemoryTaskStore implements TaskStore {
   }
 
   async create(input: CreateTaskInput): Promise<Task> {
+    assertUnderTaskCap(this.tasks, this.maxTasks);
     const timestamp = nowIso();
     const task: Task = {
       id: crypto.randomUUID(),
@@ -100,7 +127,14 @@ export class MemoryTaskStore implements TaskStore {
 }
 
 export class KvTaskStore implements TaskStore {
-  constructor(private readonly kv: KVNamespace) {}
+  private readonly maxTasks: number;
+
+  constructor(
+    private readonly kv: KVNamespace,
+    options?: TaskStoreOptions,
+  ) {
+    this.maxTasks = options?.maxTasks ?? MAX_TASKS;
+  }
 
   private async readAll(): Promise<Task[]> {
     const raw = await this.kv.get(TASKS_KV_KEY);
@@ -135,6 +169,7 @@ export class KvTaskStore implements TaskStore {
       updatedAt: timestamp,
     };
     const tasks = await this.readAll();
+    assertUnderTaskCap(tasks, this.maxTasks);
     tasks.push(task);
     await this.writeAll(tasks);
     return task;
