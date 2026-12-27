@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import worker, { createApp, resetFallbackWriteLimiter } from "../src/index";
+import worker, {
+  createApp,
+  fallbackWriteWindowKeyCount,
+  MAX_RATE_LIMIT_KEYS,
+  resetFallbackWriteLimiter,
+} from "../src/index";
 import { KvTaskStore, MemoryTaskStore, TASKS_KV_KEY } from "../src/store";
 import type { Env, ErrorResponse, HealthResponse, Task } from "../src/types";
 import { escapeHtml } from "../src/validation";
@@ -406,7 +411,7 @@ describe("KP-01 task cap and write rate limiting", () => {
     const patched = await app.fetch(
       jsonRequest(`/api/tasks/${seeded.id}`, {
         method: "PATCH",
-        headers: { "x-forwarded-for": "198.51.100.20, 192.0.2.1" },
+        headers: { "cf-connecting-ip": "198.51.100.20" },
         json: { status: "done" },
       }),
       env,
@@ -455,6 +460,161 @@ describe("KP-01 task cap and write rate limiting", () => {
     expect(third.headers.get("retry-after")).toBe("60");
     expectSecurityHeaders(third, true);
     expect((await readJson<ErrorResponse>(third)).error.code).toBe("TOO_MANY_REQUESTS");
+  });
+
+  it("enforces the local sliding-window limiter even when WRITE_LIMITER always allows", async () => {
+    const env: Env = {
+      WRITE_LIMITER: {
+        async limit() {
+          return { success: true };
+        },
+      },
+    };
+    const app = createApp(new MemoryTaskStore(), {
+      fallbackWriteLimit: { limit: 2, windowMs: 60_000 },
+    });
+    const headers = { "cf-connecting-ip": "203.0.113.77" };
+
+    const first = await app.fetch(
+      jsonRequest("/api/tasks", {
+        method: "POST",
+        headers,
+        json: { title: "First", owner: "sam" },
+      }),
+      env,
+    );
+    expect(first.status).toBe(201);
+    const task = (await readJson<{ task: Task }>(first)).task;
+
+    const second = await app.fetch(
+      jsonRequest(`/api/tasks/${task.id}`, {
+        method: "PATCH",
+        headers,
+        json: { status: "in-progress" },
+      }),
+      env,
+    );
+    expect(second.status).toBe(200);
+
+    const third = await app.fetch(
+      jsonRequest("/api/tasks", {
+        method: "POST",
+        headers,
+        json: { title: "Third", owner: "sam" },
+      }),
+      env,
+    );
+    expect(third.status).toBe(429);
+    expect(third.headers.get("retry-after")).toBe("60");
+    expectSecurityHeaders(third, true);
+    expect((await readJson<ErrorResponse>(third)).error.code).toBe("TOO_MANY_REQUESTS");
+  });
+
+  it("ignores X-Forwarded-For and shares the anonymous bucket without CF-Connecting-IP", async () => {
+    const app = createApp(new MemoryTaskStore(), {
+      fallbackWriteLimit: { limit: 2, windowMs: 60_000 },
+    });
+
+    const first = await app.fetch(
+      jsonRequest("/api/tasks", {
+        method: "POST",
+        headers: { "x-forwarded-for": "198.51.100.1" },
+        json: { title: "First", owner: "sam" },
+      }),
+    );
+    expect(first.status).toBe(201);
+    const task = (await readJson<{ task: Task }>(first)).task;
+
+    const second = await app.fetch(
+      jsonRequest(`/api/tasks/${task.id}`, {
+        method: "PATCH",
+        headers: { "x-forwarded-for": "203.0.113.9, 192.0.2.1" },
+        json: { status: "in-progress" },
+      }),
+    );
+    expect(second.status).toBe(200);
+
+    const third = await app.fetch(
+      jsonRequest("/api/tasks", {
+        method: "POST",
+        headers: { "x-forwarded-for": "192.0.2.88" },
+        json: { title: "Third", owner: "sam" },
+      }),
+    );
+    expect(third.status).toBe(429);
+    expect(third.headers.get("retry-after")).toBe("60");
+    expectSecurityHeaders(third, true);
+    expect((await readJson<ErrorResponse>(third)).error.code).toBe("TOO_MANY_REQUESTS");
+  });
+
+  it("prunes expired keys and never exceeds the configured rate-limit key cap", async () => {
+    const pruneApp = createApp(new MemoryTaskStore(), {
+      fallbackWriteLimit: { limit: 5, windowMs: 25 },
+    });
+
+    const first = await pruneApp.fetch(
+      jsonRequest("/api/tasks", {
+        method: "POST",
+        headers: { "cf-connecting-ip": "203.0.113.1" },
+        json: { title: "Expiring", owner: "sam" },
+      }),
+    );
+    expect(first.status).toBe(201);
+    expect(fallbackWriteWindowKeyCount()).toBe(1);
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    const afterExpiry = await pruneApp.fetch(
+      jsonRequest("/api/tasks", {
+        method: "POST",
+        headers: { "cf-connecting-ip": "203.0.113.2" },
+        json: { title: "Fresh", owner: "sam" },
+      }),
+    );
+    expect(afterExpiry.status).toBe(201);
+    expect(fallbackWriteWindowKeyCount()).toBe(1);
+
+    resetFallbackWriteLimiter();
+
+    const store = new MemoryTaskStore();
+    const seeded = await store.create({ title: "Cap seed", owner: "sam", blocker: null });
+    const capApp = createApp(store, {
+      fallbackWriteLimit: { limit: 1, windowMs: 60_000 },
+    });
+
+    for (let i = 0; i < MAX_RATE_LIMIT_KEYS; i += 1) {
+      const ip = `198.51.${Math.floor(i / 256)}.${i % 256}`;
+      const response = await capApp.fetch(
+        jsonRequest(`/api/tasks/${seeded.id}`, {
+          method: "PATCH",
+          headers: { "cf-connecting-ip": ip },
+          json: { status: "todo" },
+        }),
+      );
+      expect(response.status).toBe(200);
+      expect(fallbackWriteWindowKeyCount()).toBeLessThanOrEqual(MAX_RATE_LIMIT_KEYS);
+    }
+    expect(fallbackWriteWindowKeyCount()).toBe(MAX_RATE_LIMIT_KEYS);
+
+    const overflow = await capApp.fetch(
+      jsonRequest(`/api/tasks/${seeded.id}`, {
+        method: "PATCH",
+        headers: { "cf-connecting-ip": "203.0.113.250" },
+        json: { status: "in-progress" },
+      }),
+    );
+    expect(overflow.status).toBe(200);
+    expect(fallbackWriteWindowKeyCount()).toBe(MAX_RATE_LIMIT_KEYS);
+
+    const oldestAgain = await capApp.fetch(
+      jsonRequest(`/api/tasks/${seeded.id}`, {
+        method: "PATCH",
+        headers: { "cf-connecting-ip": "198.51.0.0" },
+        json: { status: "blocked" },
+      }),
+    );
+    expect(oldestAgain.status).toBe(200);
+    expect(fallbackWriteWindowKeyCount()).toBe(MAX_RATE_LIMIT_KEYS);
   });
 });
 
