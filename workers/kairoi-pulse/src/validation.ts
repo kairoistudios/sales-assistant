@@ -19,6 +19,15 @@ export class ValidationError extends Error {
   }
 }
 
+export class UnsupportedMediaTypeError extends Error {
+  readonly code = "UNSUPPORTED_MEDIA_TYPE" as const;
+
+  constructor(message = "Content-Type must be application/json.") {
+    super(message);
+    this.name = "UnsupportedMediaTypeError";
+  }
+}
+
 export function escapeHtml(value: string): string {
   return value
     .replaceAll("&", "&amp;")
@@ -40,25 +49,63 @@ export function parseStatusQuery(value: string | null): TaskStatus | undefined {
   return value;
 }
 
+function isJsonContentType(header: string | null): boolean {
+  if (header === null) {
+    return false;
+  }
+  const mediaType = header.split(";")[0]?.trim().toLowerCase();
+  return mediaType === "application/json";
+}
+
 export async function readJsonBody(request: Request): Promise<unknown> {
+  if (!isJsonContentType(request.headers.get("content-type"))) {
+    throw new UnsupportedMediaTypeError();
+  }
+
   const contentLength = request.headers.get("content-length");
   if (contentLength !== null) {
     const declared = Number(contentLength);
     if (Number.isFinite(declared) && declared > MAX_PAYLOAD_BYTES) {
-      throw new ValidationError("Request body exceeds the 8 KiB limit.");
+      throw new ValidationError("Payload too large");
     }
   }
 
-  const buffer = await request.arrayBuffer();
-  if (buffer.byteLength > MAX_PAYLOAD_BYTES) {
-    throw new ValidationError("Request body exceeds the 8 KiB limit.");
-  }
-
-  if (buffer.byteLength === 0) {
+  if (request.body === null) {
     throw new ValidationError("Request body must be valid JSON.");
   }
 
-  const text = new TextDecoder().decode(buffer);
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    if (!value) {
+      continue;
+    }
+    total += value.byteLength;
+    if (total > MAX_PAYLOAD_BYTES) {
+      await reader.cancel();
+      throw new ValidationError("Payload too large");
+    }
+    chunks.push(value);
+  }
+
+  if (total === 0) {
+    throw new ValidationError("Request body must be valid JSON.");
+  }
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  const text = new TextDecoder().decode(bytes);
   try {
     return JSON.parse(text) as unknown;
   } catch {

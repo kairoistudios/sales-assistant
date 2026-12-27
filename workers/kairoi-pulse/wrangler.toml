@@ -10,3 +10,10 @@ compatibility_date = "2026-12-27"
 [[kv_namespaces]]
 binding = "PULSE_KV"
 # id = "REPLACE_WITH_PREVIEW_KV_NAMESPACE_ID"
+
+# Per-client write limiter for POST /api/tasks and PATCH /api/tasks/:id.
+# namespace_id is an account-local positive integer identifier, not a secret.
+[[ratelimits]]
+name = "WRITE_LIMITER"
+namespace_id = "1001"
+simple = { limit = 30, period = 60 }
