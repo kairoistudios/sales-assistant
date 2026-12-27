@@ -2,6 +2,52 @@
 
 Owner: qa-bot. Branch: `dry-run/kairoi-pulse`. Never commit these results to `main`.
 
+## Latest run (PR #7 security patch)
+
+| Field | Value |
+| --- | --- |
+| Environment | preview (ledger state `staged`) |
+| Live URL | https://kairoi-pulse-preview.johnny-f67.workers.dev |
+| Deployed code commit | `a5b47fb598ceb41b6805140b97e0e94c38420e1a` (PR #7) |
+| Worker | `kairoi-pulse-preview` |
+| Worker version ID | `7b2096bd-2e25-435a-a68d-fa59058e24dc` |
+| Deployment ID | `63d7bf67-b274-44ec-8ebb-42c17993ddfe` |
+| Run start | 2026-12-27 13:58:08 EST (2026-12-27T18:58:08Z) |
+| Run end | 2026-12-27 13:58:12 EST (2026-12-27T18:58:12Z) |
+| Detail report | `docs/qa/security-regression-a5b47fb.md` |
+| Data | Synthetic only |
+
+### Summary
+
+Live security and functional regression against the PR #7 preview redeploy.
+
+- Recorded rows in the detail report: 47. Passed: 43. Failed: 3. Not verified: 1.
+- The 3 failed rows are one finding: oversize body rejection returns HTTP 400 `BAD_REQUEST` with message `Payload too large`, not the text `Request body exceeds the 8 KiB limit.` named by security-bot check 2.
+- Size rejection behavior itself was observed. The 8,192-byte invalid body was not rejected for size. Bodies of 8,193 bytes, a 9,000-byte chunked body, and an 8,193-byte chunked body were rejected for size with 400 `BAD_REQUEST` and message `Payload too large`.
+- security-bot checks 1, 3, 4, 5, 6, and 8 passed on the live preview.
+- Check 2 failed only on that exact-message clause.
+- Check 7 rate limit: PASS with caveat. A burst of 40 invalid `POST /api/tasks` returned 429 twice (`TOO_MANY_REQUESTS`, `Retry-After: 60`). Stored count stayed 6. A following invalid PATCH returned 429. Reads after the burst stayed 200. Caveat: burst request 38 returned 400 after burst request 37 returned 429, and burst request 40 returned 400 after burst request 39 returned 429. Rejection was not continuous after the first 429.
+- Check 7 task cap: NOT VERIFIED on live preview. Cap is 200. Live stored count was 6. Filling to 200 was not attempted.
+- KP-01: rate limit observed live as above. Task-cap exhaustion not verified live.
+- KP-02: PASS. `POST /api/tasks` with `Content-Type: text/plain` returned 415 and did not create a task. Missing Content-Type also 415. `PATCH` with `text/plain` returned 415 and left status unchanged. `application/json; charset=utf-8` still created a task with 201.
+- KP-03: PASS on live oversize rejection, including chunked body without a client Content-Length. Streaming abort before later chunks is internal and was not observed from HTTP.
+- KP-04: PASS. Malformed percent-encoded task id returned 400 `Malformed task id.`, not 500, and no stack trace.
+- KP-05: NOT VERIFIED live as a corrupt-record read. Public API cannot write a non-enum status. Live `GET /` returned 200 with the current synthetic store.
+- KP-08: PASS by source inspection. `workers/kairoi-pulse/.gitignore` at `a5b47fb598ceb41b6805140b97e0e94c38420e1a` contains `.dev.vars` and `.env*`.
+- Functional smoke: PASS. Health 200 `storage: "kv"`. UI 200 HTML. `GET /api/tasks` 200. Valid POST 201. Valid PATCH 200 to `in-progress`.
+
+Preview KV task count before this run: 4. After this run: 6. This run created 2 synthetic tasks. No delete route exists in v1, so they remain. The earlier cleanup item QA-58 is still open in that sense.
+
+Verdict: the PR #7 preview redeploy passes the observed security and functional regression checks except the exact oversize-message text requested by security-bot check 2. Live task-cap exhaustion remains not verified. Do not mark the release `qa-passed` as a clean close of every security regression item on that basis alone.
+
+The original v1 run record follows below, unchanged.
+
+---
+
+# Kairoi Pulse v1 preview QA results
+
+Owner: qa-bot. Branch: `dry-run/kairoi-pulse`. Never commit these results to `main`.
+
 ## Run
 
 | Field | Value |
