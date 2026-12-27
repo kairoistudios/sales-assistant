@@ -2,6 +2,40 @@
 
 Owner: qa-bot. Branch: `dry-run/kairoi-pulse`. Never commit these results to `main`.
 
+## Latest run (PR #11 KP-01 rate-limit follow-up)
+
+| Field | Value |
+| --- | --- |
+| Environment | preview (ledger state `staged`) |
+| Live URL | https://kairoi-pulse-preview.johnny-f67.workers.dev |
+| Deployed code commit | `c2d096d03086871197afbb32e46b6b68d21a2acb` (PR #11) |
+| Worker | `kairoi-pulse-preview` |
+| Worker version ID | `b6ad0b41-8357-470c-bf56-57be707303fa` |
+| Deployment ID | `83305be7-8788-47df-a5d4-3110527d9647` |
+| Run start | 2026-12-27 14:08:27 EST (2026-12-27T19:08:27Z) |
+| Run end | 2026-12-27 14:08:29 EST (2026-12-27T19:08:29Z) |
+| Detail report | `docs/qa/rate-limit-c2d096d.md` |
+| Data | Synthetic only |
+
+### Summary
+
+Live 429 verification and regression spot checks against the PR #11 preview redeploy.
+
+- Checks: 14. Passed: 9. Failed: 5.
+- Baseline reads passed. `GET /api/health` 200 `storage: "kv"`. `GET /` 200 HTML with security headers. `GET /api/tasks` 200 with 6 tasks.
+- Regression spot checks passed. `POST /api/tasks` with `text/plain` returned 415. `PATCH /api/tasks/%E0%A4%A` returned 400 `Malformed task id.`. An 8,193-byte POST returned 400 `Payload too large`.
+- KP-01 live 429 in the prescribed burst: FAIL. All 40 sequential invalid `POST /api/tasks` requests returned 400 `Request body must be valid JSON.`. No 429 and no `Retry-After`.
+- Both invalid PATCHes right after the burst returned 400, not 429.
+- Reads after the burst stayed 200. Stored task count stayed 6 before and after, with the same ids.
+- Diagnostic runs, outside the check count: after the window expired, a longer sequence of invalid writes first returned 429 at write 59 in one run and at write 61 in another. From that first 429 through the end of the sequence, every write returned 429 with `Retry-After: 60`, including both PATCHes. Zero leaks back to 400.
+- Inference: `cf-ray` suffixes alternated on sequential requests, and each suffix group allowed 30 writes before 429. The per-isolate guard in PR #11 appears to count separately on two isolates, so one client got about 60 writes per window before 429.
+
+Verdict: the PR #11 preview redeploy fails the prescribed live 429 check. 429 is enforced only after about 60 writes from this client, not within 40. Do not mark `c2d096d03086871197afbb32e46b6b68d21a2acb` `qa-passed`.
+
+The PR #7 and v1 run records follow below, unchanged.
+
+---
+
 ## Latest run (PR #7 security patch)
 
 | Field | Value |
