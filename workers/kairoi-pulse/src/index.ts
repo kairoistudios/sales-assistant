@@ -15,6 +15,7 @@ const CSP =
 
 const WRITE_LIMIT = 30;
 const WRITE_WINDOW_MS = 60_000;
+export const MAX_RATE_LIMIT_KEYS = 2048;
 const fallbackMemoryStore = new MemoryTaskStore();
 const fallbackWriteWindows = new Map<string, number[]>();
 
@@ -33,6 +34,10 @@ export interface PulseApp {
 
 export function resetFallbackWriteLimiter(): void {
   fallbackWriteWindows.clear();
+}
+
+export function fallbackWriteWindowKeyCount(): number {
+  return fallbackWriteWindows.size;
 }
 
 function securityHeaders(pathname: string, extra?: HeadersInit): Headers {
@@ -118,11 +123,7 @@ function matchTaskId(pathname: string): string | null {
 }
 
 function clientRateLimitKey(request: Request): string {
-  return (
-    request.headers.get("CF-Connecting-IP") ??
-    request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ??
-    "anonymous"
-  );
+  return request.headers.get("CF-Connecting-IP")?.trim() || "anonymous";
 }
 
 function resolveFallbackLimit(
@@ -138,14 +139,44 @@ function resolveFallbackLimit(
   return { limit: WRITE_LIMIT, windowMs: WRITE_WINDOW_MS };
 }
 
+function pruneExpiredWriteWindows(cutoff: number): void {
+  for (const [existingKey, timestamps] of fallbackWriteWindows) {
+    const recent = timestamps.filter((timestamp) => timestamp > cutoff);
+    if (recent.length === 0) {
+      fallbackWriteWindows.delete(existingKey);
+    } else if (recent.length !== timestamps.length) {
+      fallbackWriteWindows.set(existingKey, recent);
+    }
+  }
+}
+
+function evictOldestWriteWindow(): void {
+  const oldest = fallbackWriteWindows.keys().next().value;
+  if (oldest !== undefined) {
+    fallbackWriteWindows.delete(oldest);
+  }
+}
+
 function allowFallbackWrite(key: string, limit: FallbackWriteLimit): boolean {
   const now = Date.now();
   const cutoff = now - limit.windowMs;
+  pruneExpiredWriteWindows(cutoff);
+
   const recent = (fallbackWriteWindows.get(key) ?? []).filter((timestamp) => timestamp > cutoff);
   if (recent.length >= limit.limit) {
-    fallbackWriteWindows.set(key, recent);
+    if (recent.length > 0) {
+      fallbackWriteWindows.set(key, recent);
+    }
     return false;
   }
+
+  if (!fallbackWriteWindows.has(key) && fallbackWriteWindows.size >= MAX_RATE_LIMIT_KEYS) {
+    pruneExpiredWriteWindows(cutoff);
+    if (!fallbackWriteWindows.has(key) && fallbackWriteWindows.size >= MAX_RATE_LIMIT_KEYS) {
+      evictOldestWriteWindow();
+    }
+  }
+
   recent.push(now);
   fallbackWriteWindows.set(key, recent);
   return true;
@@ -163,7 +194,6 @@ async function enforceWriteRateLimit(
     if (!outcome.success) {
       return tooManyRequests(pathname, "Too many requests. Try again later.");
     }
-    return null;
   }
 
   const fallback = resolveFallbackLimit(options);
