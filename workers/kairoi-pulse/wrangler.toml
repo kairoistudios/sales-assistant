@@ -1,0 +1,12 @@
+name = "kairoi-pulse-preview"
+main = "src/index.ts"
+compatibility_date = "2026-12-27"
+
+# PULSE_KV stores the full task list as JSON under the single key "tasks:v1".
+# No account IDs, API tokens, or other secrets belong in this file.
+# deploy-bot should set `id` to the preview KV namespace ID before deploy.
+# Wrangler's installed schema requires only `binding`; omitting `id` keeps local
+# `wrangler dev` on a simulated namespace and leaves unit tests unaffected.
+[[kv_namespaces]]
+binding = "PULSE_KV"
+# id = "REPLACE_WITH_PREVIEW_KV_NAMESPACE_ID"
