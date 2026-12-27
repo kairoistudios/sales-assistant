@@ -103,3 +103,50 @@ Suggest only is the default. Approving an item is the explicit approval that all
 ## Not in this phase
 
 Chat delivery, text and voicemail intake, origination playbooks, research tiers, contract ingestion, org-map inference, and leader analytics. The schema and the adapter interfaces leave room for them. Google mail is not implemented; a second `MailCalendarAdapter` can sit next to Microsoft without changing the ledger.
+
+## Documentation Index
+
+Docs for the Kairoi Pulse v1 dry run live on branch `dry-run/kairoi-pulse`. The sections above describe the Ledger app in the repo root.
+
+### Kairoi Pulse v1 dry-run status
+
+| Field | Value |
+| --- | --- |
+| Branch | `dry-run/kairoi-pulse` |
+| Environment / state | preview / `staged` |
+| Live preview URL | https://kairoi-pulse-preview.johnny-f67.workers.dev |
+| Deployed commit | `6b72fb75304cb34c2e00884701a8eaaa8ed6c5f3` |
+| QA | 59/59 product cases passed; cleanup QA-58 failed (4 synthetic tasks remain) |
+| Security | [PR #6](https://github.com/kairoistudios/sales-assistant/pull/6) open, not merged: 1 Medium, 5 Low, 3 Info |
+
+### Features
+
+- [docs/features/kairoi-pulse.md](docs/features/kairoi-pulse.md) — Kairoi Pulse v1 feature doc: status, behavior, gaps
+- [docs/features/dev-lifecycle.md](docs/features/dev-lifecycle.md) — 8-bot fleet, handoff flow, dry-run ledger
+
+### Scope
+
+- [docs/scope/kairoi-pulse-dry-run.md](docs/scope/kairoi-pulse-dry-run.md)
+
+### Architecture
+
+- [docs/architecture/kairoi-pulse-dry-run.md](docs/architecture/kairoi-pulse-dry-run.md)
+
+### Deploy
+
+- [docs/deploy/releases.md](docs/deploy/releases.md)
+
+### Monitoring
+
+- [docs/monitoring/README.md](docs/monitoring/README.md)
+- [docs/monitoring/kairoi-pulse-preview.md](docs/monitoring/kairoi-pulse-preview.md)
+
+### QA
+
+- [docs/qa/test-plan.md](docs/qa/test-plan.md)
+- [docs/qa/results.md](docs/qa/results.md)
+
+### Security
+
+- [PR #6: docs(security): Kairoi Pulse v1 preview security audit](https://github.com/kairoistudios/sales-assistant/pull/6) — `docs/security/kairoi-pulse-dry-run.md` is on the PR head and not yet merged into `dry-run/kairoi-pulse`.
+
